@@ -8,6 +8,7 @@ from utils.llm_pick import pick_llm
 from Models.schema import AgentSchema, JudgeSchema
 from langchain_core.messages import HumanMessage, AIMessage
 from utils.database import DatabaseUtil
+from langgraph.graph import StateGraph, START, END
 
 def curate_ques(state: AgentSchema) -> AgentSchema:
     user_ques = state.user_ques
@@ -70,7 +71,7 @@ def generate_sql(state: AgentSchema) -> AgentSchema:
     return state
 
 def is_safe_sql(state: AgentSchema) -> AgentSchema:
-    sql_query = state.generated_sql
+    sql_query = state.generated_sql_query
     
     llm = pick_llm("medium")
     llm_judge = llm.with_structured_output(JudgeSchema)
@@ -134,3 +135,64 @@ def representation_node(state: AgentSchema) -> AgentSchema:
     state.messages = state.messages + [AIMessage(content=f"Final answer: {response}")]
     
     return state
+
+
+
+sql_agent_graph = StateGraph(AgentSchema)
+
+sql_agent_graph.add_node(curate_ques, name="curate", description="Curate the user's question to make it more clear and concise.")
+sql_agent_graph.add_node(prompt_query_context, name="prompt_query_context", description="Prompt the user for additional context about the query.")
+sql_agent_graph.add_node(generate_sql, name="generate_sql", description="Generate an SQL query based on the user's question and the provided context.")
+sql_agent_graph.add_node(is_safe_sql, name="is_safe_sql", description="Determine whether the generated SQL query is safe to execute or not.")
+sql_agent_graph.add_node(cancel_sql, name="cancel_sql", description="Cancel the SQL query execution if it is not safe to execute.")
+sql_agent_graph.add_node(execute_sql, name="execute_sql", description="Execute the generated SQL query on the database and retrieve the results.")
+sql_agent_graph.add_node(representation_node, name="representation_node", description="Provide a final answer to the user based on the curated question, the generated SQL query, and the result of executing that SQL query on the database.")
+
+sql_agent_graph.add_edge(START, "curate_ques")
+sql_agent_graph.add_edge("curate_ques", "prompt_query_context")
+sql_agent_graph.add_edge("prompt_query_context", "generate_sql")
+sql_agent_graph.add_edge("generate_sql", "is_safe_sql")
+
+def is_safe_sql_condition(state: AgentSchema) -> bool:
+    is_safe =  state.is_safe.lower()
+    
+    if is_safe == "yes":
+        return "execute_sql"
+    else:
+        return "cancel_sql"
+
+sql_agent_graph.add_conditional_edges(
+    "is_safe_sql",
+    is_safe_sql_condition,
+    {
+        "execute_sql": "execute_sql",
+        "cancel_sql": "cancel_sql"
+    }
+)
+sql_agent_graph.add_edge("cancel_sql", END)
+sql_agent_graph.add_edge("execute_sql", "representation_node") 
+
+
+if __name__== "__main__":
+
+    sql_analyst = sql_agent_graph.compile()
+
+    from IPython.display import display, Image
+    img = Image(sql_analyst.get_graph().draw_mermaid_png())
+    with open("sql_analyst_graph.png", "wb") as f:
+        f.write(img.data)
+        
+    input_schema = {
+        "messages": [],
+        "user_ques": "What are the diiferent payment methods available for customers in the database?",
+        "curated_ques": "",
+        "prompt_query_context": "",
+        "generated_sql_query": "",
+        "is_safe": "no",
+        "comments": "",
+        "sql_query_execution_result": "",
+        "final_answer": "",
+    }
+    
+    sql_analyst_response = sql_analyst.invoke(input_schema)
+    print(sql_analyst_response["messages"])
